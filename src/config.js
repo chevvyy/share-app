@@ -43,6 +43,13 @@ function loadConfig() {
     idleTimeoutSeconds: int('IDLE_TIMEOUT_SECONDS', 120, { min: 5 }),
     // Keep this much disk free beyond what in-flight uploads have reserved.
     diskReserveBytes: int('DISK_RESERVE_BYTES', 256 * 1024 ** 2),
+    // Single-use 4-digit PINs: lifetime, how many unused PINs one set may hold,
+    // and the wrong-guess limits that keep 10,000 PINs from being brute-forced.
+    pinTtlSeconds: int('PIN_TTL_SECONDS', 600, { min: 30, max: 3600 }),
+    maxPinsPerSet: int('MAX_PINS_PER_SET', 5, { min: 1, max: 50 }),
+    pinFailWindowSeconds: int('PIN_FAIL_WINDOW_SECONDS', 600, { min: 1 }),
+    pinMaxFailuresPerIp: int('PIN_MAX_FAILURES_PER_IP', 5, { min: 1 }),
+    pinMaxFailuresGlobal: int('PIN_MAX_FAILURES_GLOBAL', 20, { min: 1 }),
     shutdownGraceSeconds: int('SHUTDOWN_GRACE_SECONDS', 20, { min: 0, max: 3600 }),
     trustProxy: (process.env.TRUST_PROXY || 'true').toLowerCase() !== 'false',
     logLevel,

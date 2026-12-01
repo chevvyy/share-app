@@ -7,6 +7,7 @@
   const MAX_CHUNK_RETRIES = 6;
   const PARALLEL_SMALL_UPLOADS = 3;
   const JUNK_NAMES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini']);
+  const PIN_POLL_MS = 4000;
 
   const $ = (id) => document.getElementById(id);
   const el = {
@@ -19,6 +20,7 @@
     uploadCard: $('upload-card'), chooseFolder: $('choose-folder'), folder: $('folder'),
     overall: $('overall'), overallBar: $('overall-bar'), overallText: $('overall-text'),
     uploadStatus: $('upload-status'), fileTable: $('file-table'), fileList: $('file-list'), emptyMsg: $('empty-msg'),
+    pinForm: $('pin-form'), pinInput: $('pin-input'), newPin: $('new-pin'), pinList: $('pin-list'),
     downloadAll: $('download-all'), refresh: $('refresh'), deleteSet: $('delete-set'), closeSet: $('close-set'),
   };
 
@@ -30,6 +32,8 @@
     uploading: false,
     xhrs: new Set(), // upload requests in flight (up to PARALLEL_SMALL_UPLOADS + 1)
     cancelRequested: false,
+    pins: [],
+    pinPoll: null,
   };
 
   const abortAll = () => { for (const xhr of state.xhrs) xhr.abort(); };
@@ -161,6 +165,28 @@
     if (location.hash.slice(1) === id) openSet(id); else location.hash = id;
   }
 
+  async function onRedeemPin(ev) {
+    ev.preventDefault();
+    clearMessage();
+    const pin = el.pinInput.value.trim();
+    if (!/^\d{4}$/.test(pin)) {
+      showMessage('A PIN is 4 digits.');
+      return;
+    }
+    const button = el.pinForm.querySelector('button');
+    button.disabled = true;
+    try {
+      const { id } = await api('POST', '/api/pins/redeem', { pin });
+      el.pinInput.value = '';
+      location.hash = id;
+    } catch (err) {
+      showMessage(err.message);
+      el.pinInput.select();
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   // ---------------------------------------------------------------- set view
 
   async function openSet(id) {
@@ -188,6 +214,7 @@
     el.usageText.textContent = `${formatBytes(set.usedBytes)} of ${formatBytes(set.maxBytes)} used`
       + (set.reservedBytes > 0 ? ` (+${formatBytes(set.reservedBytes)} uploading)` : '');
     renderFiles(set);
+    showPins(set.pins || []);
     tick();
     if (!state.timer) state.timer = setInterval(tick, 1000);
   }
@@ -273,8 +300,86 @@
     }
   }
 
+  // ---------------------------------------------------------------- quick PINs
+
+  function showPins(pins) {
+    state.pins = pins.map((p) => ({ ...p, expiresMs: Date.parse(p.expiresAt) }));
+    renderPins();
+    const waiting = state.pins.some((p) => !p.used);
+    if (waiting && !state.pinPoll) state.pinPoll = setInterval(pollPins, PIN_POLL_MS);
+    if (!waiting) stopPinPoll();
+  }
+
+  function stopPinPoll() {
+    clearInterval(state.pinPoll);
+    state.pinPoll = null;
+  }
+
+  function renderPins() {
+    const now = Date.now() + state.clockOffsetMs;
+    el.pinList.replaceChildren();
+    for (const p of state.pins) {
+      const left = (p.expiresMs - now) / 1000;
+      if (left <= 0) continue;
+      const li = document.createElement('li');
+      li.className = p.used ? 'used' : '';
+      const code = document.createElement('span');
+      code.className = 'pin';
+      code.textContent = p.pin;
+      const st = document.createElement('span');
+      st.className = 'pstate';
+      st.textContent = p.used ? 'Used' : `Expires in ${formatClock(left).replace(/^0:/, '')}`;
+      li.append(code, st);
+      if (!p.used) {
+        const cancel = document.createElement('button');
+        cancel.type = 'button';
+        cancel.className = 'secondary small';
+        cancel.textContent = 'Cancel';
+        cancel.addEventListener('click', () => revokePin(p.pin));
+        li.append(cancel);
+      }
+      el.pinList.append(li);
+    }
+  }
+
+  async function pollPins() {
+    if (!state.set || document.hidden) return;
+    const id = state.set.id;
+    try {
+      const { pins } = await api('GET', `${setUrl(id)}/pins`);
+      if (state.set?.id === id) showPins(pins);
+    } catch (err) {
+      if (err.status === 404) stopPinPoll();
+    }
+  }
+
+  async function newPin() {
+    if (!state.set) return;
+    clearMessage();
+    el.newPin.disabled = true;
+    try {
+      await api('POST', `${setUrl(state.set.id)}/pins`);
+      await pollPins();
+    } catch (err) {
+      showMessage(err.message);
+    } finally {
+      el.newPin.disabled = false;
+    }
+  }
+
+  async function revokePin(pin) {
+    if (!state.set) return;
+    try {
+      await api('DELETE', `${setUrl(state.set.id)}/pins/${pin}`);
+    } catch (err) {
+      if (err.status !== 404) showMessage(err.message);
+    }
+    pollPins();
+  }
+
   function tick() {
     if (!state.set) return;
+    if (state.pins.length) renderPins();
     const remaining = (Date.parse(state.set.expiresAt) - (Date.now() + state.clockOffsetMs)) / 1000;
     if (remaining <= 0) {
       el.countdown.textContent = 'Expired';
@@ -311,6 +416,9 @@
     state.set = null;
     clearInterval(state.timer);
     state.timer = null;
+    stopPinPoll();
+    state.pins = [];
+    el.pinList.replaceChildren();
     el.setView.hidden = true;
     el.home.hidden = false;
     el.uploadStatus.replaceChildren();
@@ -700,6 +808,9 @@
 
   el.createForm.addEventListener('submit', onCreate);
   el.openForm.addEventListener('submit', onOpen);
+  el.pinForm.addEventListener('submit', onRedeemPin);
+  el.pinInput.addEventListener('input', () => { el.pinInput.value = el.pinInput.value.replace(/\D/g, '').slice(0, 4); });
+  el.newPin.addEventListener('click', newPin);
   el.uploadForm.addEventListener('submit', onUpload);
   el.chooseFolder.addEventListener('click', () => el.folder.click());
   el.folder.addEventListener('change', onFolderPicked);

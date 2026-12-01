@@ -75,3 +75,13 @@ tr.folder td { font-weight: 600; background: var(--bg); }
 .message.error { color: var(--danger); border-color: var(--danger); }
 .message.info { color: var(--ok); border-color: var(--ok); }
 .danger-zone { text-align: right; }
+input.pin-input { flex: 0 0 auto; font: 600 1.3rem/1 ui-monospace, monospace; letter-spacing: .35em; width: 6.5rem; text-align: center;
+  padding: .4rem .5rem; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); }
+.pin-list { list-style: none; padding: 0; margin: .5rem 0 0; display: flex; flex-wrap: wrap; gap: .6rem; }
+.pin-list li { display: flex; align-items: center; gap: .75rem; border: 1px solid var(--border); border-radius: 8px;
+  padding: .45rem .75rem; }
+.pin-list .pin { font: 700 1.6rem/1 ui-monospace, monospace; letter-spacing: .2em; font-variant-numeric: tabular-nums; }
+.pin-list .pstate { font-size: .875rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.pin-list li.used { opacity: .6; }
+.pin-list li.used .pin { text-decoration: line-through; }
+.pin-list li.used .pstate { color: var(--ok); }

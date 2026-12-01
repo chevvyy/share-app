@@ -18,6 +18,17 @@
 
     <section id="home">
       <div class="card">
+        <h2>Have a PIN?</h2>
+        <form id="pin-form">
+          <label for="pin-input">4-digit PIN</label>
+          <input id="pin-input" name="pin" type="text" class="pin-input" inputmode="numeric" pattern="[0-9]{4}"
+                 maxlength="4" autocomplete="one-time-code" placeholder="0000" required>
+          <button type="submit">Open</button>
+        </form>
+        <p class="hint">Each PIN works once and expires after a few minutes.</p>
+      </div>
+
+      <div class="card">
         <h2>Create a file set</h2>
         <form id="create-form">
           <label for="ttl">Delete after</label>
@@ -65,6 +76,16 @@
           <progress id="usage-bar" max="1" value="0"></progress>
           <span id="usage-text" class="muted"></span>
         </div>
+      </div>
+
+      <div class="card" id="pin-card">
+        <div class="set-header">
+          <h2>Quick PIN</h2>
+          <button type="button" id="new-pin" class="small">New PIN</button>
+        </div>
+        <p class="hint" id="pin-hint">Easier than a link: someone types a 4-digit PIN on this site to open this file set.
+          Each PIN works once and expires after a few minutes. Make another one for each person.</p>
+        <ul id="pin-list" class="pin-list"></ul>
       </div>
 
       <div class="card" id="upload-card">

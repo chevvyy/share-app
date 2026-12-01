@@ -9,6 +9,8 @@ Users create a **file set** and get back a 43-character random ID (256 bits from
 
 **Folders.** Pick a folder ("Choose folder") or drag one or more folders and files onto the upload box, and the set keeps the folder structure. The file list groups files by folder, and any folder, or the whole set, downloads as one `.zip`. The folder path is metadata only: files are still stored on disk under random IDs. Empty folders and OS junk files (`.DS_Store`, `Thumbs.db`, `desktop.ini`, `._*`) are skipped.
 
+**Quick PINs.** Instead of sending the link, press **New PIN** in a file set to get a 4-digit PIN. Someone types it into "Have a PIN?" on the home page and lands in the set. Each PIN works **once** and lapses after 10 minutes (or when the set expires, if sooner). After one is used, make another for the next person; a set can hold up to 5 unused PINs at a time, and its PIN list shows which ones have been used. Because only 10,000 PINs exist, wrong guesses are limited to 5 per client IP and 20 overall per 10 minutes (then `429` until the window passes), so guessing a live PIN is roughly a 1-in-500 shot at best. PINs are kept in memory only: a restart drops unused PINs, but the set and its link are unaffected.
+
 | Limit | Default | Enforced |
 |---|---|---|
 | Time until deletion | 1 min to 6 h (6 h is also a hard cap in code) | Server-side. A background sweeper deletes expired sets every 15 s, whether or not anyone visits the site. |
@@ -32,6 +34,7 @@ Uploads and downloads are streamed straight to and from disk, so memory stays fl
 │   ├── config.js       # env-var configuration with validation
 │   ├── server.js       # HTTP routing, streaming upload/download, validation, security headers
 │   ├── store.js        # file-set state, quotas/reservations, persistence, expiry sweeper
+│   ├── pins.js         # single-use 4-digit PINs and their wrong-guess limits
 │   ├── paths.js        # folder-path validation and ordering
 │   ├── zip.js          # stored (uncompressed) ZIP/ZIP64 writer for folder downloads
 │   ├── logger.js       # JSON-lines logging (set IDs are never logged, only a hash)
@@ -47,7 +50,7 @@ Uploads and downloads are streamed straight to and from disk, so memory stays fl
 ## Run and test locally
 
 ```bash
-npm test                                   # 22 end-to-end tests against a real server process + 4 ZIP unit tests
+npm test                                   # 24 end-to-end tests against a real server process + 4 ZIP unit tests
 DATA_DIR=./data PORT=8080 npm start        # then open http://localhost:8080
 ```
 
@@ -205,6 +208,11 @@ Then open **https://share.howellsas.com** in a browser. Create a set, upload a f
 | `SWEEP_INTERVAL_SECONDS` | `15` | How often expired sets are deleted |
 | `IDLE_TIMEOUT_SECONDS` | `120` | Close a connection when no bytes move for this long |
 | `DISK_RESERVE_BYTES` | `268435456` | Free space always kept on the volume |
+| `PIN_TTL_SECONDS` | `600` | How long an unused PIN stays valid (capped by the set's own expiry) |
+| `MAX_PINS_PER_SET` | `5` | Unused PINs one set may hold at once (used ones don't count) |
+| `PIN_FAIL_WINDOW_SECONDS` | `600` | Window for the wrong-PIN limits below |
+| `PIN_MAX_FAILURES_PER_IP` | `5` | Wrong PINs per client IP per window, then `429` |
+| `PIN_MAX_FAILURES_GLOBAL` | `20` | Wrong PINs from everyone per window, then all PIN redemption pauses (links still work) |
 | `SHUTDOWN_GRACE_SECONDS` | `20` | Drain time on SIGTERM (keep below `terminationGracePeriodSeconds`) |
 | `TRUST_PROXY` | `true` | Use `X-Forwarded-For` for client IPs in logs |
 | `LOG_LEVEL` | `info` | `debug` \| `info` \| `warn` \| `error` |
@@ -227,11 +235,16 @@ All errors are JSON: `{"error":{"code":"…","message":"…","requestId":"…"}}
 | `GET /api/sets/{id}/files/{fileId}` | | The file as an attachment (`Range` supported) |
 | `DELETE /api/sets/{id}/files/{fileId}` | | `204`. Frees the file's quota. |
 | `GET`/`HEAD /api/sets/{id}/archive[?path=P]` | | Folder `P` (with its subfolders), or the whole set, as one `.zip`. Stored entries (no compression), ZIP64 when needed, exact `Content-Length`, no `Range`. Same-named files get ` (2)`, ` (3)`. Uploads still in progress are left out. · `404 NOTHING_TO_ARCHIVE` · `400 INVALID_PATH` |
+| `POST /api/sets/{id}/pins` | | `201 {pin, expiresAt, remainingSeconds, used}`. A new single-use PIN for the set. · `409 PIN_LIMIT_REACHED` |
+| `GET /api/sets/{id}/pins` | | `{pins: [...]}`: unused and used PINs that have not lapsed yet (also in `GET /api/sets/{id}` as `pins`) |
+| `DELETE /api/sets/{id}/pins/{pin}` | | `204`. Cancels an unused PIN. |
+| `POST /api/pins/redeem` | `{"pin":"1234"}` | `200 {id}` and the PIN is used up · `404 PIN_NOT_FOUND` (wrong, used or lapsed; same answer for all) · `429 TOO_MANY_ATTEMPTS` + `Retry-After` |
 | `GET /healthz`, `GET /readyz` | | Liveness and readiness (readiness checks the data volume is writable) |
 
 ## Operational notes
 
 - **Single replica, `Recreate` strategy.** All state lives in one process on one volume. Each deploy or restart causes a few seconds of downtime, and in-flight uploads must be restarted. Committed files and sets survive restarts because they're persisted in `meta.json` per set. Sets that expired while the app was down are deleted at startup.
+- **Client IP** for logs and the PIN limits comes from `CF-Connecting-IP` (set by Cloudflare), then the first `X-Forwarded-For` hop, then the socket, unless `TRUST_PROXY=false`.
 - **Logs** are JSON lines on stdout/stderr. Set IDs are bearer secrets, so they are **never logged**. Logs show `set:<sha256 prefix>` instead, which still correlates log lines. If you enable Traefik access logs, note that they record request paths, which contain set IDs.
 - **Security:** downloads are always `application/octet-stream` + `Content-Disposition: attachment` + `nosniff`, so uploaded HTML can't run on the site. The UI is protected by a strict CSP and `Referrer-Policy: no-referrer`. Files are stored under random IDs, so client file names never touch the filesystem. The container runs as non-root UID 1000 with a read-only root filesystem, all capabilities dropped and the RuntimeDefault seccomp profile, which meets Pod Security "restricted".
 - **Abuse:** by design, anyone can create sets, so one person could hold all 10 slots for 6 hours. If that matters, rate-limit `POST /api/sets` at the edge, for example with a Cloudflare WAF rate-limiting rule or Cloudflare Access.

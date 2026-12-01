@@ -26,6 +26,9 @@ const ENV = {
   SWEEP_INTERVAL_SECONDS: '1',
   DISK_RESERVE_BYTES: '0',
   UPLOAD_SESSION_IDLE_SECONDS: '2',
+  MAX_PINS_PER_SET: '2',
+  PIN_MAX_FAILURES_PER_IP: '3',
+  PIN_MAX_FAILURES_GLOBAL: '8',
   LOG_LEVEL: 'warn',
 };
 
@@ -582,4 +585,62 @@ test('serves the UI with security headers', async () => {
   assert.equal((await fetch(`${BASE}/app.js`)).status, 200);
   assert.equal((await fetch(`${BASE}/nope`)).status, 404);
   assert.equal((await fetch(`${BASE}/api/sets`, { method: 'GET' })).status, 405);
+});
+
+const redeem = (pin, ip = '203.0.113.1') => fetch(`${BASE}/api/pins/redeem`, {
+  method: 'POST', headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': ip }, body: JSON.stringify({ pin }),
+}).then(async (res) => ({ status: res.status, headers: res.headers, body: await res.json() }));
+
+test('quick PIN: single use, shown on the set, more can be made, cancel and per-set cap', async () => {
+  const { body: set } = await createSet();
+  const a = await json('POST', `/api/sets/${set.id}/pins`);
+  assert.equal(a.status, 201);
+  assert.match(a.body.pin, /^\d{4}$/);
+  assert.equal(a.body.used, false);
+  assert.ok(a.body.remainingSeconds > 590 && a.body.remainingSeconds <= 600);
+
+  const ok = await redeem(a.body.pin, '203.0.113.10');
+  assert.equal(ok.status, 200);
+  assert.equal(ok.body.id, set.id);
+  const again = await redeem(a.body.pin, '203.0.113.10');
+  assert.equal(again.status, 404, 'a PIN works once');
+
+  let view = await json('GET', `/api/sets/${set.id}`);
+  assert.deepEqual(view.body.pins.map((p) => [p.pin, p.used]), [[a.body.pin, true]]);
+
+  // After using one, more can be made: the cap counts unused PINs only.
+  const b = await json('POST', `/api/sets/${set.id}/pins`);
+  const c = await json('POST', `/api/sets/${set.id}/pins`);
+  assert.equal(b.status, 201);
+  assert.equal(c.status, 201);
+  assert.notEqual(b.body.pin, c.body.pin);
+  assert.equal((await json('POST', `/api/sets/${set.id}/pins`)).body.error.code, 'PIN_LIMIT_REACHED');
+
+  assert.equal((await fetch(`${BASE}/api/sets/${set.id}/pins/${b.body.pin}`, { method: 'DELETE' })).status, 204);
+  assert.equal((await redeem(b.body.pin, '203.0.113.11')).status, 404, 'cancelled PIN is dead');
+  assert.equal((await redeem(c.body.pin, '203.0.113.12')).body.id, set.id);
+  view = await json('GET', `/api/sets/${set.id}/pins`);
+  assert.deepEqual(view.body.pins.map((p) => p.used), [true, true]);
+
+  // A PIN of a deleted set does not open anything.
+  const d = await json('POST', `/api/sets/${set.id}/pins`);
+  await deleteAll();
+  assert.equal((await redeem(d.body.pin, '203.0.113.13')).status, 404);
+});
+
+test('quick PIN: wrong guesses are limited per IP and globally', async () => {
+  const { body: set } = await createSet();
+  const { body: { pin } } = await json('POST', `/api/sets/${set.id}/pins`);
+  const wrong = String((Number(pin) + 1) % 10000).padStart(4, '0');
+  // The previous test left 3 wrong guesses on the global counter (limit 8).
+  for (let i = 0; i < 3; i += 1) assert.equal((await redeem(wrong, '198.51.100.1')).status, 404);
+  const blocked = await redeem(pin, '198.51.100.1');
+  assert.equal(blocked.status, 429, 'blocked IP cannot redeem even the right PIN');
+  assert.ok(Number(blocked.headers.get('retry-after')) > 0);
+
+  // Other IPs keep going until the global limit (8) trips, then everyone waits.
+  assert.equal((await redeem('abcd', '198.51.100.2')).status, 404);
+  assert.equal((await redeem(wrong, '198.51.100.3')).status, 404);
+  assert.equal((await redeem(pin, '198.51.100.4')).status, 429);
+  await deleteAll();
 });

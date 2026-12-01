@@ -3,6 +3,7 @@
 const { loadConfig } = require('./config');
 const { createLogger } = require('./logger');
 const { SetStore } = require('./store');
+const { PinStore } = require('./pins');
 const { createServer } = require('./server');
 
 let log = createLogger(process.env.LOG_LEVEL || 'info');
@@ -29,7 +30,8 @@ async function main() {
   const store = new SetStore(config, log);
   await store.init();
 
-  const server = createServer({ config, store, log, state });
+  const pins = new PinStore(config, log);
+  const server = createServer({ config, store, pins, log, state });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(config.port, config.host, resolve);

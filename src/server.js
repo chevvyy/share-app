@@ -12,6 +12,7 @@ const { HttpError } = require('./errors');
 const { setRef, redactIds } = require('./logger');
 const { sanitizeFolderPath, comparePathName, MAX_PATH_DEPTH, MAX_PATH_CHARS } = require('./paths');
 const { planZip, entryNames } = require('./zip');
+const { pinView } = require('./pins');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const STATIC_FILES = {
@@ -40,6 +41,8 @@ const FILE_ROUTE = /^\/api\/sets\/([^/]+)\/files\/([^/]+)$/;
 const UPLOADS_ROUTE = /^\/api\/sets\/([^/]+)\/uploads$/;
 const UPLOAD_ROUTE = /^\/api\/sets\/([^/]+)\/uploads\/([^/]+)$/;
 const ARCHIVE_ROUTE = /^\/api\/sets\/([^/]+)\/archive$/;
+const PINS_ROUTE = /^\/api\/sets\/([^/]+)\/pins$/;
+const PIN_ROUTE = /^\/api\/sets\/([^/]+)\/pins\/([^/]+)$/;
 const QUIET_PATHS = new Set(['/healthz', '/readyz']);
 
 function loadStaticAssets() {
@@ -193,7 +196,7 @@ async function streamBodyInto(req, upload, start, expected) {
   }
 }
 
-function setView(set, config) {
+function setView(set, config, pins) {
   const now = Date.now();
   return {
     id: set.id,
@@ -208,6 +211,7 @@ function setView(set, config) {
     files: [...set.files.values()]
       .sort((a, b) => a.uploadedAt - b.uploadedAt)
       .map((f) => fileView(f)),
+    pins: pins.forSet(set.id, now).map((r) => pinView(r, now)),
   };
 }
 
@@ -219,11 +223,14 @@ function fileView(file) {
 
 // ------------------------------------------------------------------ server
 
-function createServer({ config, store, log, state }) {
+function createServer({ config, store, pins, log, state }) {
   const assets = loadStaticAssets();
 
   function clientIp(req) {
     if (config.trustProxy) {
+      // Set by Cloudflare at the edge; X-Forwarded-For's first hop can be supplied by the client.
+      const cf = req.headers['cf-connecting-ip'];
+      if (typeof cf === 'string' && cf.length > 0) return cf.trim();
       const xff = req.headers['x-forwarded-for'];
       if (typeof xff === 'string' && xff.length > 0) return xff.split(',')[0].trim();
     }
@@ -245,7 +252,7 @@ function createServer({ config, store, log, state }) {
       throw new HttpError(400, 'INVALID_TTL', '"ttlSeconds" must be a whole number of seconds.');
     }
     const set = await store.create(ttl);
-    sendJson(res, 201, setView(set, config));
+    sendJson(res, 201, setView(set, config, pins));
   }
 
   /** Convert a failed body write into the right client-facing error. */
@@ -265,7 +272,7 @@ function createServer({ config, store, log, state }) {
   async function commitAndRespond(res, set, upload) {
     try {
       const file = await store.commitUpload(upload);
-      sendJson(res, 201, { file: fileView(file), set: setView(set, config) });
+      sendJson(res, 201, { file: fileView(file), set: setView(set, config, pins) });
     } catch (err) {
       await store.abortUpload(upload);
       throw err;
@@ -487,6 +494,12 @@ function createServer({ config, store, log, state }) {
     }
   }
 
+  async function handleRedeemPin(req, res) {
+    const body = await readJson(req);
+    const setId = pins.redeem(body?.pin, clientIp(req), (id) => Boolean(store.get(id)));
+    sendJson(res, 200, { id: setId });
+  }
+
   async function handleReady(res) {
     if (!store.ready || state.shuttingDown) {
       sendJson(res, 503, { status: state.shuttingDown ? 'shutting-down' : 'starting' });
@@ -544,6 +557,10 @@ function createServer({ config, store, log, state }) {
         ...store.stats(),
       });
     }
+    if (p === '/api/pins/redeem') {
+      if (method !== 'POST') throw methodNotAllowed(['POST']);
+      return handleRedeemPin(req, res);
+    }
     if (p === '/api/sets') {
       if (method !== 'POST') throw methodNotAllowed(['POST']);
       return handleCreateSet(req, res);
@@ -551,8 +568,9 @@ function createServer({ config, store, log, state }) {
     if ((m = SET_ROUTE.exec(p))) {
       const set = getSet(m[1]);
       ctx.set = setRef(set.id);
-      if (method === 'GET') return sendJson(res, 200, setView(set, config));
+      if (method === 'GET') return sendJson(res, 200, setView(set, config, pins));
       if (method === 'DELETE') {
+        pins.dropSet(set.id);
         await store.deleteSet(set, 'deleted-by-user');
         return sendNoContent(res);
       }
@@ -595,6 +613,20 @@ function createServer({ config, store, log, state }) {
       const set = getSet(m[1]);
       ctx.set = setRef(set.id);
       return handleArchive(req, res, ctx, set, url);
+    }
+    if ((m = PINS_ROUTE.exec(p))) {
+      const set = getSet(m[1]);
+      ctx.set = setRef(set.id);
+      if (method === 'POST') return sendJson(res, 201, pinView(pins.create(set)));
+      if (method === 'GET') return sendJson(res, 200, { pins: pins.forSet(set.id).map((r) => pinView(r)) });
+      throw methodNotAllowed(['GET', 'POST']);
+    }
+    if ((m = PIN_ROUTE.exec(p))) {
+      if (method !== 'DELETE') throw methodNotAllowed(['DELETE']);
+      const set = getSet(m[1]);
+      ctx.set = setRef(set.id);
+      pins.revoke(set, m[2]);
+      return sendNoContent(res);
     }
     const asset = assets.get(p);
     if (asset) {
